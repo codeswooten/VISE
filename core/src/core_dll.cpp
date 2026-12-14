@@ -2139,9 +2139,16 @@ void read_frame_count_thunk(void* user)
 }
 
 // The game's frame number, from the script thread about to run (TLS and script
-// context already checked). Empty when the native is not there or faults.
+// context already checked). Empty when the native is not there or faults, or
+// once shutdown has begun. Under g_core_dispatch_mutex, as the dispatch is:
+// clear_script_bridge() clears `core` under it, so a visit that outlives its
+// drain wait never reads through a released Core or registry. The caller does
+// not hold the mutex (the dispatch block takes it after this returns).
 std::optional<uint32_t> read_game_frame_count() noexcept
 {
+    std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
+    if (!g_script_bridge.active.load(std::memory_order_acquire))
+        return std::nullopt;
     const auto* registry = g_script_bridge.core ? g_script_bridge.core->native_registry() : nullptr;
     if (!registry || !registry->contains(kGetFrameCountHash))
         return std::nullopt;
