@@ -183,8 +183,13 @@ struct ScriptTickScheduler {
     // screens, the main menu), the time-based `tick_interval` path picks the
     // thread as before. Set from the config after `reset`, which keeps it.
     bool every_frame = false;
-    // Guards against a pinned thread entered twice in one frame.
+    // A cheap first filter for a pinned thread entered twice in one frame. The
+    // game does enter it twice in some frames, sometimes just over 1 ms apart,
+    // so the hook also compares the game's frame number (`ticked_in_frame`).
     static constexpr auto kMinFrameGap = std::chrono::milliseconds(1);
+    // The game frame number (MISC::GET_FRAME_COUNT) of the last tick, if known.
+    uint32_t last_tick_frame = 0u;
+    bool tick_frame_known = false;
 
     TimePoint last_tick{};
     TimePoint next_tick{};
@@ -203,7 +208,22 @@ struct ScriptTickScheduler {
         deferred_calls = 0u;
         deferring = false;
         initialized_clock = false;
+        last_tick_frame = 0u;
+        tick_frame_known = false;
         rich_pin.reset();
+    }
+
+    // game_tick = frame: a tick already ran in game frame `frame`.
+    bool ticked_in_frame(uint32_t frame) const noexcept
+    {
+        return tick_frame_known && frame == last_tick_frame;
+    }
+
+    // Records the game frame a committed tick ran in.
+    void note_tick_frame(uint32_t frame) noexcept
+    {
+        last_tick_frame = frame;
+        tick_frame_known = true;
     }
 
     // Time-based due predicate (`tick_interval` since the last tick).

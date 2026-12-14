@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -967,18 +968,24 @@ bool test_core_plugin_tick_perf()
 
 // Mirrors the script-thread hook's use of the scheduler for one visit of `thread`
 // (`rich`: the thread holds ped, object and vehicle tasks). Returns whether it ticked.
-bool hook_visit(ScriptTickScheduler& sched, TimePoint now, uintptr_t thread, bool rich)
+// `frame` is the game's frame number when the hook could read it (game_tick = frame).
+bool hook_visit(ScriptTickScheduler& sched, TimePoint now, uintptr_t thread, bool rich,
+                std::optional<uint32_t> frame = std::nullopt)
 {
     const bool frame_visit = sched.is_frame_visit(now, thread);
     const bool due = sched.is_due(now) || frame_visit;
     const auto gate = sched.rich_pin.observe(now, sched.tick_interval, thread, due);
     if (gate != RichThreadPin::Gate::proceed || !due)
         return false;
+    if (sched.every_frame && frame.has_value() && sched.ticked_in_frame(*frame))
+        return false;
     const auto decision = sched.evaluate(now, true, rich, rich, rich, frame_visit);
     sched.rich_pin.note_probed(now, thread, decision == ScriptTickDecision::dispatch_rich && rich);
     if (!is_dispatch_decision(decision))
         return false;
     (void)sched.commit_dispatch(now);
+    if (frame.has_value())
+        sched.note_tick_frame(*frame);
     return true;
 }
 
@@ -1041,9 +1048,16 @@ bool test_scheduler_every_frame_guards()
     CHECK(hook_visit(sched, f, kRich, true));
     CHECK(!hook_visit(sched, f + us(200), kRich, true));
 
+    // In game, the pinned thread is entered twice in some frames, sometimes just over
+    // 1 ms apart: past kMinFrameGap, so only the game's frame number stops a second tick.
+    const TimePoint f2 = f + us(8333);
+    CHECK(hook_visit(sched, f2, kRich, true, 500u));
+    CHECK(!hook_visit(sched, f2 + us(1500), kRich, true, 500u));
+    CHECK(hook_visit(sched, f2 + us(8333), kRich, true, 501u));
+
     // A frame visit of the pinned thread that is no longer rich does not tick
     // early, drops the pin, and starts no deferral.
-    const TimePoint g = f + us(8333);
+    const TimePoint g = f2 + us(2 * 8333);
     CHECK(!hook_visit(sched, g, kRich, false));
     CHECK(sched.rich_pin.pinned == 0u);
     CHECK(!sched.deferring);

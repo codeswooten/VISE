@@ -2120,6 +2120,38 @@ void report_script_context_window(std::chrono::steady_clock::time_point now) noe
     g_script_bridge.window_passed = 0u;
 }
 
+constexpr uint64_t kGetFrameCountHash = 0x030EFF3E882056A7ull;  // MISC::GET_FRAME_COUNT
+
+struct FrameCountRead {
+    const vise::core::NativeRegistry* registry = nullptr;
+    bool ok = false;
+    uint32_t frame = 0u;
+};
+
+void read_frame_count_thunk(void* user)
+{
+    auto& read = *static_cast<FrameCountRead*>(user);
+    vise::core::NativeCallContext ctx{};
+    if (read.registry->invoke(kGetFrameCountHash, ctx) == VISE_OK && ctx.return_count >= 1u) {
+        read.frame = static_cast<uint32_t>(ctx.returns[0]);
+        read.ok = true;
+    }
+}
+
+// The game's frame number, from the script thread about to run (TLS and script
+// context already checked). Empty when the native is not there or faults.
+std::optional<uint32_t> read_game_frame_count() noexcept
+{
+    const auto* registry = g_script_bridge.core ? g_script_bridge.core->native_registry() : nullptr;
+    if (!registry || !registry->contains(kGetFrameCountHash))
+        return std::nullopt;
+    FrameCountRead read{};
+    read.registry = registry;
+    if (vise::core::invoke_guarded(read_frame_count_thunk, &read).faulted || !read.ok)
+        return std::nullopt;
+    return read.frame;
+}
+
 void script_tick_detour(void* script_thread)
 {
     auto* orig = reinterpret_cast<Gta6ScriptInterpFn>(g_script_bridge.original_interp.load(std::memory_order_acquire));
@@ -2162,9 +2194,15 @@ void script_tick_detour(void* script_thread)
                 // the rich gameplay script among them. The pinned thread is always
                 // among those that get checked, so a reused scrThread* cannot stay pinned.
                 if (pin_gate == vise::core::RichThreadPin::Gate::proceed && due) {
+                    std::optional<uint32_t> game_frame;
                     if (!has_valid_title_thread_tls() || !script_context_ready(now)) {
                         g_script_bridge.scheduler.rich_pin.note_context_blocked(
                             now, g_script_bridge.scheduler.tick_interval, thread_key);
+                    } else if (g_script_bridge.scheduler.every_frame &&
+                               (game_frame = read_game_frame_count()).has_value() &&
+                               g_script_bridge.scheduler.ticked_in_frame(*game_frame)) {
+                        // game_tick = frame: this game frame already had its tick (the
+                        // game enters some script threads twice in a frame).
                     } else {
                         ScriptThreadProbeContext probe{};
                         probe.script_thread = script_thread;
@@ -2213,6 +2251,8 @@ void script_tick_detour(void* script_thread)
                             }
 
                             const double dt_seconds = g_script_bridge.scheduler.commit_dispatch(now);
+                            if (game_frame.has_value())
+                                g_script_bridge.scheduler.note_tick_frame(*game_frame);
 
                             in_vise_tick = true;
                             try {
