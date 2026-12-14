@@ -966,8 +966,6 @@ bool test_core_plugin_tick_perf()
     return true;
 }
 
-} // namespace
-
 // Feeds `frames` rich script-thread visits spaced `frame_us` apart, each shifted by a
 // repeating jitter pattern, and returns how many of them dispatched a tick.
 int count_rich_ticks(ScriptTickScheduler& sched, int frames, int64_t frame_us)
@@ -1044,6 +1042,8 @@ bool test_scheduler_rate_cap_with_slack()
     CHECK(count_rich_ticks(s3, 400, 25000) == 400);
     return true;
 }
+
+} // namespace
 
 int main()
 {
