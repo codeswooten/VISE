@@ -965,6 +965,108 @@ bool test_core_plugin_tick_perf()
     return true;
 }
 
+// Mirrors the script-thread hook's use of the scheduler for one visit of `thread`
+// (`rich`: the thread holds ped, object and vehicle tasks). Returns whether it ticked.
+bool hook_visit(ScriptTickScheduler& sched, TimePoint now, uintptr_t thread, bool rich)
+{
+    const bool frame_visit = sched.is_frame_visit(now, thread);
+    const bool due = sched.is_due(now) || frame_visit;
+    const auto gate = sched.rich_pin.observe(now, sched.tick_interval, thread, due);
+    if (gate != RichThreadPin::Gate::proceed || !due)
+        return false;
+    const auto decision = sched.evaluate(now, true, rich, rich, rich, frame_visit);
+    sched.rich_pin.note_probed(now, thread, decision == ScriptTickDecision::dispatch_rich && rich);
+    if (!is_dispatch_decision(decision))
+        return false;
+    (void)sched.commit_dispatch(now);
+    return true;
+}
+
+// `frames` game frames `frame_us` apart: an ambient script thread runs first, the
+// rich gameplay thread 1 ms later. Counts ticks, and those the ambient thread got.
+struct FrameRun {
+    int ticks = 0;
+    int ambient_ticks = 0;
+};
+FrameRun run_frames(ScriptTickScheduler& sched, TimePoint start, int frames, int64_t frame_us)
+{
+    constexpr uintptr_t kAmbient = 0x1000u;
+    constexpr uintptr_t kRich = 0x2000u;
+    FrameRun run{};
+    for (int i = 0; i < frames; ++i) {
+        const TimePoint f = start + us(i * frame_us);
+        if (hook_visit(sched, f, kAmbient, false)) {
+            ++run.ticks;
+            ++run.ambient_ticks;
+        }
+        if (hook_visit(sched, f + ms(1), kRich, true))
+            ++run.ticks;
+    }
+    return run;
+}
+
+bool test_scheduler_every_frame_follows_game_rate()
+{
+    const TimePoint t0 = TimePoint{} + ms(1000);
+    for (const int64_t frame_us : {16667, 8333, 6944, 4167}) {  // 60, 120, 144, 240 fps
+        auto sched = make_60hz_scheduler();
+        sched.every_frame = true;
+        const int frames = static_cast<int>(10'000'000 / frame_us);  // 10 s
+        const auto run = run_frames(sched, t0, frames, frame_us);
+        // The first frame or two find and pin the rich thread; every frame after ticks,
+        // always on the rich thread.
+        CHECK(run.ticks >= frames - 2 && run.ticks <= frames);
+        CHECK(run.ambient_ticks == 0);
+    }
+
+    // game_tick = fixed at 120 fps: no more than tick_hz.
+    auto fixed = make_60hz_scheduler();
+    const auto run = run_frames(fixed, t0, 1200, 8333);
+    CHECK(run.ticks <= 601);
+    return true;
+}
+
+bool test_scheduler_every_frame_guards()
+{
+    constexpr uintptr_t kRich = 0x2000u;
+    constexpr uintptr_t kAmbient = 0x1000u;
+    auto sched = make_60hz_scheduler();
+    sched.every_frame = true;
+    const TimePoint t0 = TimePoint{} + ms(1000);
+    (void)run_frames(sched, t0, 10, 8333);
+    CHECK(sched.rich_pin.pinned == kRich);
+
+    // The pinned thread entered twice within a millisecond: one tick.
+    const TimePoint f = t0 + us(10 * 8333);
+    CHECK(hook_visit(sched, f, kRich, true));
+    CHECK(!hook_visit(sched, f + us(200), kRich, true));
+
+    // A frame visit of the pinned thread that is no longer rich does not tick
+    // early, drops the pin, and starts no deferral.
+    const TimePoint g = f + us(8333);
+    CHECK(!hook_visit(sched, g, kRich, false));
+    CHECK(sched.rich_pin.pinned == 0u);
+    CHECK(!sched.deferring);
+
+    // Loading screen: the rich thread is gone for 300 ms. The tick_interval path
+    // keeps ticking on what is there (deferral fallback), then the rich thread is
+    // pinned again and every frame ticks.
+    auto s2 = make_60hz_scheduler();
+    s2.every_frame = true;
+    (void)run_frames(s2, t0, 10, 8333);
+    int loading_ticks = 0;
+    TimePoint now = t0 + us(10 * 8333);
+    for (int i = 0; i < 36; ++i, now += us(8333)) {
+        if (hook_visit(s2, now, kAmbient, false))
+            ++loading_ticks;
+    }
+    CHECK(loading_ticks >= 2);
+    const auto back = run_frames(s2, now, 120, 8333);
+    CHECK(back.ticks >= 115);
+    CHECK(s2.rich_pin.pinned == kRich);
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -979,6 +1081,8 @@ int main()
         {"scheduler_60fps", test_scheduler_60fps},
         {"scheduler_20fps", test_scheduler_20fps},
         {"scheduler_5fps", test_scheduler_5fps},
+        {"scheduler_every_frame_follows_game_rate", test_scheduler_every_frame_follows_game_rate},
+        {"scheduler_every_frame_guards", test_scheduler_every_frame_guards},
         {"scheduler_ped_only_deferral", test_scheduler_ped_only_deferral},
         {"scheduler_veh_task_preference", test_scheduler_veh_task_preference},
         {"scheduler_main_menu_time_fallback", test_scheduler_main_menu_time_fallback},
