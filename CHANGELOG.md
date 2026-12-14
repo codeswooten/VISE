@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - **Script ticks skipped about one game frame in four at the default `tick_hz = 60` (`core/include/vise/script_tick_scheduler.hpp`):** a tick was due only once a full `1/tick_hz` had passed since the last one, so with the game at 60 fps any frame that arrived a fraction of a millisecond early got no tick (1.0.2.1, counted against `MISC::GET_FRAME_COUNT`: 832 ticks for 1,154 game frames over 19 s). On the skipped frames, entities a script sets every tick moved the game's way and were put back on the next, and UI kit sprites (one frame each) were missing. A tick may now run up to a quarter interval before its deadline, and deadlines keep a fixed cadence (restarted after falling half an interval behind, never due sooner than half an interval after the last tick), so the average rate stays `tick_hz` while frames at that rate all tick (1,148 ticks for 1,151 game frames). Covered by `scheduler_frame_jitter_at_tick_rate` and `scheduler_rate_cap_with_slack`.
+- **Empty cash balances.** `VISE::_ADD_CASH` returns 0 when reading or taking from an empty bucket, so the transfer menu can read a wallet at $0.
 
 ---
 
