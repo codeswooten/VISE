@@ -523,7 +523,12 @@ void VISE_MS_ABI script_tick_detour(void* script_thread)
         const bool gap_ok = now - g_script_bridge.last_tick >= kMinFrameGap;
         if (g_script_bridge.every_frame && (gap_ok || !g_script_bridge.frame_tick.frame_known) &&
             has_valid_title_thread_tls()) {
-            if (auto* frame_core = g_script_bridge.core.load(std::memory_order_acquire)) {
+            // Under the dispatch mutex, as the dispatch below: shutdown clears `core`
+            // under it, so a detour that outlives shutdown's drain wait never reads
+            // through a released Core. Released before the dispatch block takes it.
+            std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
+            if (auto* frame_core = g_script_bridge.core.load(std::memory_order_acquire);
+                g_script_bridge.active.load(std::memory_order_acquire) && frame_core != nullptr) {
                 game_frame = read_game_frame_count(*frame_core);
                 due = vise::linux_preload::frame_tick_due(due, game_frame,
                                                           g_script_bridge.frame_tick, gap_ok);
