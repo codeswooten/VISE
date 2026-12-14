@@ -2,6 +2,7 @@
 #  define _GNU_SOURCE
 #endif
 
+#include "linux_frame_tick.hpp"
 #include "linux_inline_hook.hpp"
 #include "linux_pdata_scanner.hpp"
 #include "proc_maps_parser.hpp"
@@ -101,13 +102,12 @@ struct LiveScriptBridge {
     bool initialized_clock = false;
     // game_tick = frame: tick once per game frame number instead of at tick_hz.
     bool every_frame = false;
-    uint32_t last_tick_frame = 0u;
-    bool tick_frame_known = false;
+    vise::linux_preload::FrameTickState frame_tick{};
 };
 
 constexpr uint64_t kGetFrameCountHash = 0x030EFF3E882056A7ull;  // MISC::GET_FRAME_COUNT
-// Script threads of one frame run within a few milliseconds; the frame number is
-// only read once this long has passed since the last tick.
+// Script threads of one frame run within a few milliseconds; after the first tick a new
+// frame number only counts once this long has passed since the last tick.
 constexpr auto kMinFrameGap = std::chrono::milliseconds(1);
 
 // The game's frame number through the core's native registry (the live native
@@ -519,13 +519,14 @@ void VISE_MS_ABI script_tick_detour(void* script_thread)
         // game_tick = frame: due when the game's frame number has moved on since the
         // last tick, whether or not tick_interval has passed. Without a frame number
         // (native missing or failed) the tick_interval deadline above still applies.
-        if (g_script_bridge.every_frame && now - g_script_bridge.last_tick >= kMinFrameGap &&
+        // The first tick reads it too, so a second visit in that frame does not tick.
+        const bool gap_ok = now - g_script_bridge.last_tick >= kMinFrameGap;
+        if (g_script_bridge.every_frame && (gap_ok || !g_script_bridge.frame_tick.frame_known) &&
             has_valid_title_thread_tls()) {
             if (auto* frame_core = g_script_bridge.core.load(std::memory_order_acquire)) {
                 game_frame = read_game_frame_count(*frame_core);
-                if (game_frame.has_value())
-                    due = !g_script_bridge.tick_frame_known ||
-                          *game_frame != g_script_bridge.last_tick_frame;
+                due = vise::linux_preload::frame_tick_due(due, game_frame,
+                                                          g_script_bridge.frame_tick, gap_ok);
             }
         }
         if (due && has_valid_title_thread_tls()) {
@@ -550,10 +551,7 @@ void VISE_MS_ABI script_tick_detour(void* script_thread)
                 g_script_bridge.total_ticks.fetch_add(1u, std::memory_order_relaxed) + 1u;
             g_tick_count.store(ticks, std::memory_order_relaxed);
             g_script_bridge.next_tick = now + g_script_bridge.tick_interval;
-            if (game_frame.has_value()) {
-                g_script_bridge.last_tick_frame = *game_frame;
-                g_script_bridge.tick_frame_known = true;
-            }
+            vise::linux_preload::note_frame_tick(g_script_bridge.frame_tick, game_frame);
         }
     }
 }
@@ -1236,8 +1234,7 @@ private:
                 g_script_bridge.initialized_clock = false;
                 g_script_bridge.every_frame =
                     (config.game_tick == vise::core::GameTick::frame);
-                g_script_bridge.last_tick_frame = 0u;
-                g_script_bridge.tick_frame_known = false;
+                g_script_bridge.frame_tick = {};
                 g_script_bridge.original_interp.store(nullptr, std::memory_order_release);
 
                 if (script_hook.install(target_addr,
